@@ -1,9 +1,10 @@
 # Qwen4-35B-A3B-abliterated · 本地部署
 
 在 Mac（Apple Silicon）上跑 [Qwen4-35B-A3B](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF) 消融版的 llama.cpp 服务，
-OpenAI 兼容接口，可直接喂给 Pi / pi-web-ui / 任何 OpenAI 客户端。
+暴露 OpenAI 兼容接口，任何支持自定义 base_url 的客户端都能接。
 
-实测机型：**MacBook Pro M1 Pro / 32GB** → 128K 上下文，**22~25 tok/s**。
+本仓库默认参数取自实测机型 **MacBook Pro M1 Pro / 32GB → 128K 上下文、22~25 tok/s**，
+其中上下文长度、KV 量化等是**按 32GB 内存算出来的**，换机器需要重调（见下文「按你的机器调」）。
 
 ## 快速开始
 
@@ -17,7 +18,7 @@ cd model-deploy
 ./daemon.sh status
 ```
 
-需要在 [pi](https://pi.dev) 里用的话，把 `models.json` 里的 `local` provider 填进 `~/.pi/agent/models.json`，模型名 `local/qwen4-ablit`。
+接口地址 `http://127.0.0.1:47613/v1`，模型名 `qwen4-ablit`。
 
 ## daemon.sh
 
@@ -34,10 +35,11 @@ PORT=50000 ./daemon.sh start    # 换端口
 
 服务默认 `http://127.0.0.1:47613/v1`，只监听本机。
 
-> 端口 47613 是刻意选的：macOS 的 `net.inet.ip.portrange.first = 49152`，
-> 49152 以上会被随机出站连接占用，所以必须取在它下面，同时避开 ollama 的 11434。
+> 默认端口 47613 只是取了个不常被占用的值。若要换端口请注意：
+> 小于 `49152`（macOS `net.inet.ip.portrange.first` 默认起点），否则会和随机出站连接抢端口；
+> Linux 上对应的安全下限是 `32768` 以下（`net.ipv4.ip_local_port_range` 起点）。
 
-## 性能实测（M1 Pro 32GB）
+## 性能实测（参考：M1 Pro 32GB）
 
 | 上下文 | KV 量化 | 速度 | 说明 |
 |---|---|---|---|
@@ -63,7 +65,6 @@ PORT=50000 ./daemon.sh start    # 换端口
 model-deploy/
 ├── daemon.sh             启动/停止/状态
 ├── models.ini            llama.cpp router preset（模型参数都在这）
-├── models.json.example   Pi provider 配置样例
 ├── scripts/
 │   ├── fetch.sh          下载模型 + 二进制（带 SHA256 校验）
 │   └── dl.sh             并发分块下载器（fetch.sh 调用它）
@@ -97,18 +98,45 @@ lazy-mode = auto
 override-tensor = per_layer_token_embd=CPU
 ```
 
-### 四个不能删的参数
+### 参数分两类
 
-删了直接跑不起来或 OOM：
+**通用，任何机器都建议保留：**
 
-- `override-tensor = per_layer_token_embd=CPU` —— 11GB PLE 表压到 CPU 侧
-- `lazy-mode = auto` —— PLE 表按需从 SSD 读，不常驻内存
-- `cache-type-k/v = q4_0` —— 128K 的 KV 必须量化，q8_0 会 OOM
-- `batch-size = 512` —— router 子进程默认 2048，会把 Metal 打爆
+- `jinja = true` —— 用模型的 chat template
+- `flash-attn = on` —— KV 量化需要它
+- `batch-size / ubatch-size = 512` —— router 子进程默认 2048，Metal 上会直接 OOM
+- `lazy-mode = auto` —— PLE 表按需从磁盘读，不常驻内存
+- `override-tensor = per_layer_token_embd=CPU` —— 把 11GB 的 PLE 表压到 CPU 侧
+
+**按你的内存算出来的，换机器要重调：**
+
+- `ctx-size` —— 上下文长度，KV 缓存随它线性增长
+- `cache-type-k/v` —— KV 量化，`q4_0` 最省、`f16` 质量最好
+
+不想改文件的话，用环境变量覆盖（优先级高于 `models.ini`）：
+
+```bash
+CTX=32768 ./daemon.sh start                    # 16GB 机器
+CTX=262144 KV=q8_0 ./daemon.sh start           # 64GB+ 机器
+KV=f16 ./daemon.sh start                       # 要最高 KV 精度
+EXTRA="--threads 8" ./daemon.sh start          # 透传任意 llama-server 参数
+```
+
+粗算公式：`ctx` 每增加 1K，`q4_0` 的 KV 约 +16MB（40 层 MoE）。
 
 > **相对路径的坑**：`model` / `mmproj` 是相对路径，基准是**启动时的工作目录**，
 > 不是 ini 文件所在目录。`daemon.sh` 第一行 `cd "$(dirname "$0")"` 就是为这个，
 > 别删。有了它，你在任何地方调用、文件夹改名挪位置都不会失效。
+
+## 接入客户端
+
+任何支持 OpenAI 兼容接口的客户端都可以，填两项：
+
+| 项 | 值 |
+|---|---|
+| Base URL | `http://127.0.0.1:47613/v1` |
+| Model | `qwen4-ablit` |
+| API Key | 随便填（不校验） |
 
 ## 下载与代理
 

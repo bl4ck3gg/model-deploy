@@ -1,7 +1,7 @@
 #!/bin/bash
 # ═══════════════════════════════════════════════════════════════════
 #  Qwen4-35B-A3B-abliterated (UD-Q4_K_M)  ·  llama.cpp 本地服务
-#  M1 Pro / 32GB  ·  128K 上下文  ·  约 22-25 tok/s
+#  上下文、KV 量化等参数见 models.ini（按你的内存调）
 #
 #  ./daemon.sh start | stop | restart | status | logs | fg
 # ═══════════════════════════════════════════════════════════════════
@@ -11,12 +11,26 @@ set -uo pipefail
 # 基准是「启动时的工作目录」，换个目录启动就会 failed to load model。
 cd "$(dirname "$0")" || exit 1
 
+# 端口可换。默认 47613 只是取了个不常见的值：避开 8080/11434 这类常被占用的，
+# 且小于 49152（Linux 的 ip_local_port_range 与 macOS 的 ip.portrange.first 默认起点）。
 PORT="${PORT:-47613}"
 PIDFILE="$PWD/.daemon.pid"
 LOG="$PWD/server.log"
 BIN="$PWD/bin/llama-server"
 ARGS=(--models-preset models.ini --models-autoload --jinja
       --host 127.0.0.1 --port "$PORT" --no-webui)
+
+# ── 机器相关参数：环境变量优先，覆盖 models.ini 里的值 ──────────────
+# 这些是「按内存/显存算出来的」，不该写死在仓库里。
+#   CTX=32768                上下文长度
+#   KV=f16                   KV 量化（f16 / q8_0 / q4_0）
+#   NGL=999                  卸载到 GPU 的层数
+#   EXTRA="--threads 8"      透传任意 llama-server 参数
+[ -n "${CTX:-}" ] && ARGS+=(-c "$CTX")
+[ -n "${KV:-}" ]  && ARGS+=(-ctk "$KV" -ctv "$KV")
+[ -n "${NGL:-}" ] && ARGS+=(-ngl "$NGL")
+# shellcheck disable=SC2206
+[ -n "${EXTRA:-}" ] && ARGS+=($EXTRA)
 
 die() { echo "✗ $*" >&2; exit 1; }
 pid()  { [ -f "$PIDFILE" ] && cat "$PIDFILE" 2>/dev/null; }
@@ -46,7 +60,7 @@ start() {
   if alive; then
     echo "● 已启动  pid $(pid)"
     echo "   地址  http://127.0.0.1:$PORT/v1"
-    echo "   模型  local/qwen4-ablit    （pi 里选这个）"
+    echo "   模型  qwen4-ablit    （API 里 model 字段用这个）"
     echo "   首次请求加载模型，约 5 秒"
   else
     rm -f "$PIDFILE"
