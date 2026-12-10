@@ -1,0 +1,106 @@
+#!/bin/bash
+# ═══════════════════════════════════════════════════════════════════
+#  下载模型与二进制到 data/ 和 bin/
+#
+#  ./scripts/fetch.sh            下载模型（缺什么下什么）
+#  ./scripts/fetch.sh --bin      只下载 llama.cpp 二进制
+#  ./scripts/fetch.sh --check    只校验已有文件，不下载
+#  ./scripts/fetch.sh --all      全部（模型 + 二进制）
+#
+#  镜像：hf-mirror.com（huggingface.co 在国内被墙）
+#  需要：curl, shasum
+# ═══════════════════════════════════════════════════════════════════
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+REPO="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+MIRROR="${HF_MIRROR:-https://hf-mirror.com}"
+BASE="$MIRROR/$REPO/resolve/main"
+
+LLAMA_BUILD="b13132"
+LLAMA_REPO="ggml-org/llama.cpp"
+LLAMA_FILE="llama-${LLAMA_BUILD}-bin-macos-arm64.zip"
+LLAMA_URL="https://github.com/$LLAMA_REPO/releases/download/$LLAMA_BUILD/$LLAMA_FILE"
+PROXY="${DL_PROXY:-}"          # 例：socks5://127.0.0.1:1080（github 被墙时用）
+
+# 分片文件 → 分块数（分块数必须与上次一致，否则续传会错位）
+MODEL_FILES=(
+  "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf|16"
+  "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf|8"
+  "mmproj-BF16.gguf|4"
+)
+
+die() { echo "✗ $*" >&2; exit 1; }
+mkdir -p data bin
+
+# SHA256SUMS.txt 里路径带目录前缀，例如 "UD-Q4_K_M/Foo.gguf"，
+# 所以按「路径以 /<basename> 结尾」或「整字段相等」来匹配。
+sha_of() { awk -v f="$1" '($2==f) || ($2 ~ "/" f "$") {print $1; exit}' SHA256SUMS.txt 2>/dev/null; }
+
+verify() {   # verify <file> <expected-sha>
+  local f="$1" want="$2" got
+  [ -f "$f" ] || return 1
+  got=$(shasum -a 256 "$f" | awk '{print $1}')
+  [ "$got" = "$want" ]
+}
+
+fetch_model() {  # fetch_model <repo-path> <chunks>
+  local rp="$1" n="$2" out="data/$(basename "$1")" want
+  want=$(sha_of "$(basename "$rp")")
+
+  if verify "$out" "$want"; then
+    echo "✓ $(basename "$out")  已存在且校验通过"
+    return 0
+  fi
+
+  echo "↓ $(basename "$out")  (分 $n 块)"
+  ./scripts/dl.sh "$BASE/$rp" "$out" "$n" || die "下载失败: $rp"
+
+  if [ -n "$want" ]; then
+    verify "$out" "$want" || die "SHA256 不符: $(basename "$out")"
+    echo "✓ SHA256 通过"
+  else
+    echo "! SHA256SUMS.txt 里没有这个文件，跳过校验"
+  fi
+}
+
+fetch_bin() {
+  if [ -x "bin/llama-server" ]; then
+    echo "✓ bin/llama-server  已存在  ($(./bin/llama-server --version 2>&1 | head -1))"
+    return 0
+  fi
+  echo "↓ llama.cpp $LLAMA_BUILD  (~17M)"
+  local tmp; tmp=$(mktemp -d)
+  local pc=(); [ -n "$PROXY" ] && pc=(--proxy "$PROXY")
+  curl -fL --progress-bar "${pc[@]}" -o "$tmp/l.zip" "$LLAMA_URL" || die "下载失败（github 可能需要 DL_PROXY=socks5://127.0.0.1:1080）"
+  unzip -qo "$tmp/l.zip" -d "$tmp/x" || die "解压失败"
+  local d; d=$(find "$tmp/x" -maxdepth 1 -type d -name 'llama-*' | head -1)
+  [ -n "$d" ] || d="$tmp/x"
+  cp -R "$d"/* bin/
+  chmod +x bin/llama-server bin/llama-* 2>/dev/null
+  rm -rf "$tmp"
+  echo "✓ bin/ 就绪"
+}
+
+check_all() {
+  local ok=1
+  for entry in "${MODEL_FILES[@]}"; do
+    local rp="${entry%|*}" f="data/$(basename "${entry%|*}")" want
+    want=$(sha_of "$(basename "$rp")")
+    if verify "$f" "$want"; then echo "✓ $(basename "$f")"
+    else echo "✗ $(basename "$f")  缺失或不符"; ok=0; fi
+  done
+  [ -x bin/llama-server ] && echo "✓ bin/llama-server" || { echo "✗ bin/llama-server"; ok=0; }
+  return $((1-ok))
+}
+
+case "${1:-}" in
+  --check) check_all; exit $? ;;
+  --bin)   fetch_bin ;;
+  --all)   fetch_bin; for e in "${MODEL_FILES[@]}"; do fetch_model "${e%|*}" "${e#*|}"; done ;;
+  "")      for e in "${MODEL_FILES[@]}"; do fetch_model "${e%|*}" "${e#*|}"; done ;;
+  *)       echo "用法: ./scripts/fetch.sh [--check|--bin|--all]"; exit 1 ;;
+esac
+
+echo
+echo "完成。启动： ./daemon.sh start"
