@@ -8,7 +8,7 @@
 #  ./scripts/fetch.sh --all      全部（模型 + 二进制）
 #
 #  镜像：hf-mirror.com（huggingface.co 在国内被墙）
-#  需要：curl, unzip（sha256 校验会自动选 shasum 或 sha256sum）
+#  需要：curl, tar（sha256 校验会自动选 shasum 或 sha256sum）
 # ═══════════════════════════════════════════════════════════════════
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -20,23 +20,29 @@ BASE="$MIRROR/$REPO/resolve/main"
 LLAMA_BUILD="b13132"
 LLAMA_REPO="ggml-org/llama.cpp"
 
-# 自动识别平台：macOS 只出 arm64；Linux 按 CPU 架构选
+# 自动识别平台。上游资产命名（b13132 实测）：
+#   macOS  llama-bXXXXX-bin-macos-arm64.tar.gz / -macos-x64.tar.gz
+#   Linux  llama-bXXXXX-bin-ubuntu-x64.tar.gz  / -ubuntu-arm64.tar.gz
+#   加速版  -ubuntu-cuda-13.5-x64 / -ubuntu-rocm-10.0-x64 / -ubuntu-sycl-fp16-x64
+# 用 VARIANT 覆盖，例如： VARIANT=cuda-13.5-x64 ./scripts/fetch.sh --bin
 detect_platform() {
   local os arch
   os=$(uname -s); arch=$(uname -m)
   case "$os" in
-    Darwin) echo "macos-arm64" ;;
+    Darwin)
+      case "$arch" in arm64|aarch64) echo "macos-arm64" ;; *) echo "macos-x64" ;; esac ;;
     Linux)
       case "$arch" in
-        x86_64|amd64)  echo "linux-x64" ;;
-        aarch64|arm64) echo "linux-arm64" ;;
-        *) echo "linux-$arch" ;;
+        x86_64|amd64)  echo "ubuntu-${VARIANT:-x64}" ;;
+        aarch64|arm64) echo "ubuntu-${VARIANT:-arm64}" ;;
+        *) echo "" ;;
       esac ;;
-    *) echo "unsupported" ;;
+    *) echo "" ;;
   esac
 }
 PLATFORM="${PLATFORM:-$(detect_platform)}"
-LLAMA_FILE="llama-${LLAMA_BUILD}-bin-${PLATFORM}.zip"
+[ -n "$PLATFORM" ] || die "不支持的系统：$(uname -s) $(uname -m)"
+LLAMA_FILE="llama-${LLAMA_BUILD}-bin-${PLATFORM}.tar.gz"
 LLAMA_URL="https://github.com/$LLAMA_REPO/releases/download/$LLAMA_BUILD/$LLAMA_FILE"
 PROXY="${DL_PROXY:-}"          # 例：socks5://127.0.0.1:1080（github 被墙时用）
 
@@ -94,11 +100,16 @@ fetch_bin() {
   fi
   echo "↓ llama.cpp $LLAMA_BUILD  (~17M)"
   local tmp; tmp=$(mktemp -d)
-  local pc=(); [ -n "$PROXY" ] && pc=(--proxy "$PROXY")
-  curl -fL --progress-bar "${pc[@]}" -o "$tmp/l.zip" "$LLAMA_URL" || die "下载失败（github 可能需要 DL_PROXY=socks5://127.0.0.1:1080）"
-  unzip -qo "$tmp/l.zip" -d "$tmp/x" || die "解压失败"
-  local d; d=$(find "$tmp/x" -maxdepth 1 -type d -name 'llama-*' | head -1)
-  [ -n "$d" ] || d="$tmp/x"
+  # 注意 set -u：空数组直接展开 "${pc[@]}" 会报 unbound variable，用 ${pc[@]+...} 包裹
+  local pc=()
+  [ -n "$PROXY" ] && pc=(--proxy "$PROXY")
+  curl -fL --progress-bar ${pc[@]+"${pc[@]}"} -o "$tmp/l.tar.gz" "$LLAMA_URL" \
+    || die "下载失败：$LLAMA_FILE
+   github 被墙时用 DL_PROXY=socks5://127.0.0.1:1080
+   想看有哪些资产：gh release view $LLAMA_BUILD -R $LLAMA_REPO"
+  tar -xzf "$tmp/l.tar.gz" -C "$tmp" || die "解压失败"
+  local d; d=$(find "$tmp" -maxdepth 1 -type d -name 'llama-*' | head -1)
+  [ -n "$d" ] || d="$tmp"
   cp -R "$d"/* bin/
   chmod +x bin/llama-server bin/llama-* 2>/dev/null
   rm -rf "$tmp"
