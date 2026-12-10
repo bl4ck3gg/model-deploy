@@ -8,7 +8,7 @@
 #  ./scripts/fetch.sh --all      全部（模型 + 二进制）
 #
 #  镜像：hf-mirror.com（huggingface.co 在国内被墙）
-#  需要：curl, shasum
+#  需要：curl, unzip（sha256 校验会自动选 shasum 或 sha256sum）
 # ═══════════════════════════════════════════════════════════════════
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -19,7 +19,24 @@ BASE="$MIRROR/$REPO/resolve/main"
 
 LLAMA_BUILD="b13132"
 LLAMA_REPO="ggml-org/llama.cpp"
-LLAMA_FILE="llama-${LLAMA_BUILD}-bin-macos-arm64.zip"
+
+# 自动识别平台：macOS 只出 arm64；Linux 按 CPU 架构选
+detect_platform() {
+  local os arch
+  os=$(uname -s); arch=$(uname -m)
+  case "$os" in
+    Darwin) echo "macos-arm64" ;;
+    Linux)
+      case "$arch" in
+        x86_64|amd64)  echo "linux-x64" ;;
+        aarch64|arm64) echo "linux-arm64" ;;
+        *) echo "linux-$arch" ;;
+      esac ;;
+    *) echo "unsupported" ;;
+  esac
+}
+PLATFORM="${PLATFORM:-$(detect_platform)}"
+LLAMA_FILE="llama-${LLAMA_BUILD}-bin-${PLATFORM}.zip"
 LLAMA_URL="https://github.com/$LLAMA_REPO/releases/download/$LLAMA_BUILD/$LLAMA_FILE"
 PROXY="${DL_PROXY:-}"          # 例：socks5://127.0.0.1:1080（github 被墙时用）
 
@@ -35,12 +52,18 @@ mkdir -p data bin
 
 # SHA256SUMS.txt 里路径带目录前缀，例如 "UD-Q4_K_M/Foo.gguf"，
 # 所以按「路径以 /<basename> 结尾」或「整字段相等」来匹配。
+# 跨平台 SHA256：macOS 有 shasum，Linux 有 sha256sum
+sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else sha256sum "$1" | awk '{print $1}'; fi
+}
+
 sha_of() { awk -v f="$1" '($2==f) || ($2 ~ "/" f "$") {print $1; exit}' SHA256SUMS.txt 2>/dev/null; }
 
 verify() {   # verify <file> <expected-sha>
   local f="$1" want="$2" got
   [ -f "$f" ] || return 1
-  got=$(shasum -a 256 "$f" | awk '{print $1}')
+  got=$(sha256 "$f")
   [ "$got" = "$want" ]
 }
 
